@@ -2,26 +2,64 @@ const slots=['Opening stage','Closing stage','Keynote','Premium booth'],choices=
 const uuid=()=>crypto.randomUUID()
 function check(ok,message,status=400){if(!ok)throw Object.assign(Error(message),{status})}
 function str(x,n=90){check(typeof x==='string'&&x.trim()&&x.trim().length<=n,'Enter a value up to '+n+' characters.');return x.trim()}
+const slotIds=['opening_stage','closing_stage','keynote','premium_booth']
+function normalized(value){
+ return value.normalize('NFKC').toLowerCase().replace(/[\u200b-\u200d\ufeff]/g,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim()
+}
+function placement(name){
+ const text=normalized(name)
+ const matches=slotIds.filter(id=>{
+  const part=id.replace('_',' ')
+  return (' '+text+' ').includes(' '+part+' ')||(' '+text+' ').includes(' '+part.replace(' ','')+' ')
+ })
+ if(matches.length>1||/\b(opening (and )?closing|closing (and )?opening) stage\b/.test(text))return {error:'Use a separate row for each exclusive placement.'}
+ if(!matches.length)return {id:null}
+ const id=matches[0]
+ if(/\b(recap|summary|highlights|recording|transcript)\b/.test(text)&&! /\b(rights|exclusive|branding|slot|reservation)\b/.test(text))return {id:null}
+ return {id}
+}
+function slotId(r){return placement(r.name).id}
+function summary(d){
+ const live=d.people.filter(p=>p.live).flatMap(p=>p.rows),drafts=d.people.filter(p=>!p.live)
+ return {confirmed_items:live.length,evidence_submitted:live.filter(r=>r.proof).length,draft_sponsors:drafts.length,proposed_items:drafts.reduce((n,p)=>n+p.rows.length,0)}
+}
+async function digest(value){
+ const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value))
+ return Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('')
+}
 function items(rows){
  check(Array.isArray(rows)&&rows.length&&rows.length<=40,'Add between 1 and 40 deliverables.')
  const seen=new Set()
  return rows.map(r=>{
- let name=str(r.name),s=name.toLowerCase()
- let match=slots.find(x=>s.includes(x.toLowerCase())||s.replace(/[_-]/g,' ').includes(x.toLowerCase()))
- if(match){name=match;check(!seen.has(name),'Only one '+name+' is available.');seen.add(name)}
+ const name=str(r.name,500),match=placement(name)
+ check(!match.error,match.error)
+ if(match.id){check(!seen.has(match.id),'Only one '+slots[slotIds.indexOf(match.id)]+' is available.');seen.add(match.id)}
  let proof=r.proof?str(r.proof,1000):''
- if(proof)check(URL.canParse(proof)&&new URL(proof).protocol==='https:','Use an HTTPS proof link.')
+ if(proof)check(URL.canParse(proof)&&new URL(proof).protocol==='https:'&&!new URL(proof).username&&!new URL(proof).password,'Use an HTTPS proof link.')
  let due=r.due||''
  check(!due||(/^\d{4}-\d\d-\d\d$/.test(due)&&Number.isFinite(Date.parse(due))&&new Date(due).toISOString().startsWith(due)),'Invalid date.')
- return {name,owner:r.owner?str(r.owner,60):'',due,proof}
+ return {name,placement_id:match.id,owner:r.owner?str(r.owner,60):'',due,proof}
  })
 }
 function availability(d,skip){
- let held={}
- for(let p of d.people)if(p.live&&p.id!==skip)for(let r of p.rows)if(slots.includes(r.name))held[r.name]=p.name
+ let held=Object.create(null)
+ for(const p of d.people)if(p.live&&p.id!==skip)for(const r of p.rows){
+  const id=slotId(r)
+  if(id)held[id]=held[id]?held[id]+' / '+p.name:p.name
+ }
  return held
 }
-function conflicts(d,p){let h=availability(d,p.id);return p.rows.filter(r=>h[r.name]).map(r=>r.name+' is reserved by '+h[r.name])}
+function conflicts(d,p){
+ const h=availability(d,p.id)
+ return p.rows.map(slotId).filter(id=>id&&h[id]).map(id=>slots[slotIds.indexOf(id)]+' is reserved by '+h[id])
+}
+async function replay(db,id,key,fingerprint){
+ const d=await read(db,id,key)
+ check(d.initial?.fingerprint===fingerprint,'Request ID already used for different terms. Use a new private request ID.',409)
+ const p=d.people.find(x=>x.id===d.initial.pid)
+ check(p,'Original draft was removed. Start a new request.',409)
+ return {d,key,p}
+}
 async function read(db,id,key,guest=false){
  let row=await db.prepare('SELECT * FROM events WHERE id=?').bind(id).first()
  check(row&&(guest||key===row.secret),'Workspace unavailable. Check your link.',404)
@@ -31,10 +69,18 @@ async function change(db,a,key){
  let fresh=!a.id
  let d=fresh?{id:uuid(),event:str(a.event),people:[],log:[],rev:0}:await read(db,a.id,key)
  if(fresh)key=uuid()
+ if(a.mcp&&!fresh)check(str(a.event).normalize('NFKC').toLowerCase().replace(/\s+/g,' ')===d.event.normalize('NFKC').toLowerCase().replace(/\s+/g,' '),'Workspace belongs to '+d.event+'. Check the event name or use another workspace.',409)
+ if(fresh&&a.mcp&&a.request_id!==undefined){
+  check(typeof a.request_id==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(a.request_id),'Use a new private random UUID v4 as request_id.')
+  const token=a.request_id.toLowerCase()
+  d.id=await digest('event:'+token);key=await digest('editor:'+token)
+  d.initial={fingerprint:await digest(JSON.stringify([a.event,a.name,a.tier,a.rows]))}
+ }
  if(!fresh&&a.rev!==undefined)check(d.rev===a.rev,'Workspace updated elsewhere. Refresh before editing.',409)
  let p=d.people.find(x=>x.id===a.pid),note=''
  if(a.op==='start'&&fresh){
  if(a.sample){
+ d.sample=true
  d.people=['Linear','Figma','Notion','Stripe','Vercel','Slack'].map((name,i)=>({name,id:uuid(),tier:['Title','Gold','Gold','Silver','Silver','Community'][i],live:i<4,rows:[['Keynote','Workshop','Newsletter','Logo placement'],['Premium booth','Social post','Workshop'],['Logo placement','Newsletter','Workshop'],['LinkedIn post','Social post'],['Opening stage','Workshop'],['Newsletter','Social post']][i].map((name,j)=>({name,due:'2027-03-'+(10+i+j),owner:['Events','Design','Marketing'][j%3],proof:j<[3,2,3,1,0,0][i]?'https://example.org/':''}))}))
  }
  note='Workspace created'
@@ -45,6 +91,7 @@ async function change(db,a,key){
  if(other&&a.mcp&&JSON.stringify(other.rows)===JSON.stringify(rows)&&other.tier===tier)return {d,key,p:other}
  check(!other,'This sponsor already exists. Edit the existing record.',409)
  if(!p){check(d.people.length<100,'Event limit reached.');p={id:uuid()};d.people.unshift(p)}
+ if(fresh&&d.initial)d.initial.pid=p.id
  Object.assign(p,{name,rows,tier,live:!!a.live})
  if(p.live)check(!conflicts(d,p).length,conflicts(d,p).join('. '),409)
  else delete p.share
@@ -60,14 +107,15 @@ async function change(db,a,key){
  d.log.unshift({note,time:Date.now()});d.log.length=Math.min(d.log.length,100)
  let {id,rev,...body}=d,data=JSON.stringify(body)
  check(data.length<450000,'Workspace is full.')
- let result=await (fresh?db.prepare('INSERT INTO events VALUES(?,?,1,?)').bind(id,key,data):db.prepare('UPDATE events SET rev=rev+1,data=? WHERE id=? AND rev=?').bind(data,id,rev)).run()
+ let result=await (fresh?db.prepare('INSERT OR IGNORE INTO events VALUES(?,?,1,?)').bind(id,key,data):db.prepare('UPDATE events SET rev=rev+1,data=? WHERE id=? AND rev=?').bind(data,id,rev)).run()
+ if(fresh&&d.initial&&!result.meta.changes)return replay(db,id,key,d.initial.fingerprint)
  check(result.meta.changes===1,'Another organizer saved first. Refresh and retry.',409)
  d.rev++
  return {d,key,p}
 }
 const field={type:'string'}, workspace={...field,description:'Private workspace code from Connect Claude or earlier tool response. Reuse for the same event.'}
 const tools=[
- {name:'create_sponsor_draft',description:'Create a new event if no workspace code is supplied. Otherwise add to that workspace. Always return the full organizer review URL including its fragment. Never confirm or publish. Repeat rows for multiple posts.',inputSchema:{type:'object',properties:{workspace,event:field,sponsor:field,tier:field,deliverables:{type:'array',minItems:1,maxItems:40,items:{type:'object',properties:{name:{...field,description:'For exclusive slots use exactly one of '+slots.join(', ')+'. Other benefits are free text.'},owner:field,due:{...field,description:'YYYY-MM-DD or omit'}},required:['name']}}},required:['event','sponsor','deliverables']}},
+ {name:'create_sponsor_draft',description:'Only human confirmation reserves a placement. For a new event generate a private random UUID v4 request_id and reuse it on retries. Without a workspace a new event is created. Otherwise add to that workspace. Always return the full organizer review URL including its fragment. Never confirm or publish. Repeat rows for multiple posts.',inputSchema:{type:'object',properties:{workspace,request_id:{...field,description:'Optional secret random UUID v4 for first creation. Never use a public or predictable value. Never display this code.'},event:field,sponsor:field,tier:field,deliverables:{type:'array',minItems:1,maxItems:40,items:{type:'object',properties:{name:{...field,description:'Preserve the full original terms. Use one placement per row. Exclusive slots include '+slots.join(', ')+'. Other benefits are free text.'},owner:field,due:{...field,description:'YYYY-MM-DD or omit'}},required:['name']}}},required:['event','sponsor','deliverables']}},
  ...['check_availability','get_sponsor_status'].map((name,i)=>({name,description:i?'List sponsor fulfillment progress.':'Show reserved and available exclusive benefits.',inputSchema:{type:'object',properties:{workspace},required:['workspace']}}))]
 async function rpc(m,db,origin){
  let {id,method,params}=m
@@ -81,13 +129,15 @@ async function rpc(m,db,origin){
  let {name,arguments:a}=params,[eid,key]=(a.workspace||'').trim().split('.'),d,p
  check(tools.some(t=>t.name===name),'Unknown tool')
  if(name===tools[0].name){
- let out=await change(db,{op:'save',id:eid,event:a.event,name:a.sponsor,tier:a.tier,rows:a.deliverables.map(({name,owner,due})=>({name,owner,due})),mcp:true},key)
+ check(!a.workspace||eid&&key&&a.workspace.trim().split('.').length===2,'Invalid workspace code.')
+ check(Array.isArray(a.deliverables),'Provide a list of deliverables.')
+ let out=await change(db,{op:'save',id:eid,request_id:a.request_id,event:a.event,name:a.sponsor,tier:a.tier,rows:a.deliverables.map(({name,owner,due})=>({name,owner,due})),mcp:true},key)
  ;({d,key,p}=out)
  }else d=await read(db,eid,key)
  let held=availability(d),code=d.id+'.'+key
- let info={event:d.event,reserved:held,available:slots.filter(s=>!held[s])}
- if(p)Object.assign(info,{sponsor:p.name,confirmed:p.live,conflicts:conflicts(d,p),workspace:code,review_url:origin+'/#edit/'+code+'/'+p.id})
- if(name===tools[2].name)info.progress=d.people.map(x=>({sponsor:x.name,confirmed:x.live,delivered:x.rows.filter(r=>r.proof).length,total:x.rows.length}))
+ let info={event:d.event,reserved:Object.fromEntries(Object.entries(held).map(([id,v])=>[slots[slotIds.indexOf(id)],v])),available:slots.filter((s,i)=>!held[slotIds[i]]),summary:summary(d),policy:'Only confirmed sponsors reserve slots. Evidence is submitted, not independently verified. Draft items are excluded from totals.'}
+ if(p)Object.assign(info,{sponsor:p.name,confirmed:p.live,deliverables:p.rows,conflicts:conflicts(d,p),workspace:code,review_url:origin+'/#edit/'+code+'/'+p.id})
+ if(name===tools[2].name)info.progress=d.people.map(x=>({sponsor:x.name,confirmed:x.live,evidence_submitted:x.live?x.rows.filter(r=>r.proof).length:0,total:x.live?x.rows.length:0,proposed:x.live?0:x.rows.length}))
  result={content:[{type:'text',text:JSON.stringify(info)}]}
  }catch(e){result={isError:true,content:[{type:'text',text:e.status?e.message:'Invalid request. Check the workspace and deliverables.'}]}}
  }else if(method!=='ping')error={code:-32601,message:'Method not found'}
@@ -109,7 +159,7 @@ export default {async fetch(req,env){
  return Response.json({event:d.event,name:p.name,tier:p.tier,rows:p.rows.map(({name,due,proof})=>({name,due,proof}))})
  }
  if(a.op==='read')return Response.json({d:await read(db,a.id,a.key)})
- check(a.op==='start'||(a.id&&Number.isInteger(a.rev)),'Missing workspace revision')
+ check(a.op==='start'?!a.id:(a.id&&Number.isInteger(a.rev)),'Missing workspace revision')
  return Response.json(await change(db,{...a,mcp:false},a.key))
  }catch(e){return Response.json({error:e.status?e.message:'Request failed. Check your input and try again.'},{status:e.status||400})}
 }}
@@ -154,64 +204,69 @@ select,.search{height:33px;padding:5px 9px;font-size:12px}.search input{height:2
 @media(max-width:900px){.bar{flex-wrap:wrap;padding:12px 18px}.navline{order:3;width:100%;justify-content:space-between;gap:4px}.content{padding:21px 18px 55px}.stat{flex-direction:column;align-items:start!important}.bar .left{gap:7px}}
 @media(max-width:620px){.stats{grid-template-columns:1fr 1fr;gap:10px}.stat,.stat:last-child{padding:10px;align-items:center!important;flex-direction:row}.stat span{font-size:10px}.stat b{font-size:19px}.statusline{display:none}.brandbar{font-size:14px}.bar .left button,.navline button{padding:6px;font-size:11px}.titleline{align-items:start}.tape{font-size:10px}td,th{padding:9px 6px}.cut{max-width:102px}.name{font-size:12px}.tools{width:100%;justify-content:space-between}.search{max-width:160px}.bar,.content{padding-inline:13px}.bar .left svg{display:none}.scroll{box-shadow:2px 2px}.top{position:static}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
-</style><body><div id="app" class="muted">Opening workspace…</div><dialog id="modal"></dialog><div id="toast" role="status"></div><script>const slots=${JSON.stringify(slots)},choices=${JSON.stringify(choices)},availability=${availability},conflicts=${conflicts};(${client})();</script></body></html>`}
+*:focus-visible{outline:3px solid #533fc8;outline-offset:3px}.task{overflow-wrap:anywhere}.stat span{white-space:normal;text-align:left}.task input{min-height:38px}.stat{min-width:0}#recovery pre{overflow-wrap:anywhere}
+@media(max-width:680px){.stat,.stat:last-child{padding:9px;gap:3px}.stat span svg{display:none}.stat span{max-width:98px}.pill{white-space:normal;display:inline-block}.formrow label:first-child{min-width:100%}.cut{max-width:78px}.box .row{flex-wrap:wrap}.content .statusline{display:inline-flex;font-size:9px}.bar .left{gap:4px}.brandbar{font-size:12px}.bar{gap:6px}.bar .left button{font-size:10px}.box input{font-size:16px}dialog{max-height:90dvh}.scroll{overflow-x:auto}.stat b{font-size:18px}.name{gap:4px}footer button{min-height:40px}}
+</style><body><div id="app" class="muted">Opening workspace…</div><dialog id="modal" aria-labelledby="dialogTitle"></dialog><div id="toast" role="status"></div><script>const slotIds=${JSON.stringify(slotIds)},normalized=${normalized},placement=${placement},slotId=${slotId},summary=${summary},slots=${JSON.stringify(slots)},choices=${JSON.stringify(choices)},availability=${availability},conflicts=${conflicts};(${client})();</script></body></html>`}
 function client(){
 const $=s=>document.querySelector(s),app=$('#app'),modal=$('#modal'),esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;')
 const paths={lock:'M6 10V7a6 6 0 0112 0v3M4 10h16v12H4zM12 15v3',grid:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',users:'M15 21v-2a5 5 0 00-5-5H7a5 5 0 00-5 5v2M12 7a3.5 3.5 0 11-7 0 3.5 3.5 0 017 0M16 4q6 3 0 7M17 14q5 1 5 7',box:'M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10M8 4.5l9 5',history:'M3 11a9 9 0 119 10 9 9 0 01-8-5M3 4v7h6M12 7v5l4 2',check:'M21 12a9 9 0 11-9-9h3M8 11l4 4 10-11',plus:'M5 12h14M12 5v14',link:'M10 13a5 5 0 017-7l2-2M14 11a5 5 0 01-7 7l-2 2M8 16l8-8',search:'M17 10a7 7 0 11-14 0 7 7 0 0114 0M15 15l6 6',x:'M5 5l14 14M19 5L5 19',menu:'M3 5h18M3 12h18M3 19h18',flag:'M5 22V3C11-1 16 7 21 3V15C16 19 11 11 5 15',arrow:'M9 5l7 7-7 7',list:'M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1',edit:'M4 16L17 3l4 4L8 20l-5 1zM14 6l4 4'}
 const icon=(k,size=17)=>`<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="${k==='flag'?'#f7bd62':'none'}" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[k]}"/></svg>`
 const btn=(act,text,k='',c='')=>`<button type="button" class="${c}" data-a="${act}" aria-label="${esc((text||act).split("<")[0]||act)}">${k?icon(k):''}${text}</button>`
 const brand='<div class="brand"><span class="mark">'+icon('lock',18)+'</span>SponsorLock</div>',hero=''
-let delivery='',syncing=false,lastSync=0;let d,key,view='Overview',pid,query='',filter='',guest=false,historyList=JSON.parse(localStorage.slEvents||'[]'),timeout
+let delivery='',syncing=false,lastSync=0;let pending;let d,key,view='Overview',pid,query='',filter='',guest=false,historyList=JSON.parse(localStorage.slEvents||'[]'),timeout
 const code=()=>d.id+'.'+key,share=p=>location.origin+'/#view/'+d.id+'/'+p.share
 function toast(s){if(modal.open){$('#error').textContent=s;return}$('#toast').textContent=s;clearTimeout(timeout);timeout=setTimeout(()=>$('#toast').textContent='',3200)}
-async function api(a){let r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(a)});let b=await r.json();if(!r.ok)throw Error(b.error);return b}
+async function api(a){let r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(a)});let b=await r.json();if(!r.ok)throw Object.assign(Error(b.error||'Request failed'),{status:r.status});return b}
 function remember(){historyList=[{event:d.event,code:code()},...historyList.filter(x=>x.code!==code())].slice(0,30);localStorage.slEvents=JSON.stringify(historyList);history.replaceState(null,'','/#edit/'+code())}
 async function save(a){
  delivery='';let res=await api(a.op==='start'?a:{id:d.id,key,rev:d.rev,...a})
  d=res.d;key=res.key;remember();modal.close();render();return res.p
 }
 const done=p=>p.rows.filter(r=>r.proof).length
-function state(p){return conflicts(d,p).length?'Conflict':!p.live?'Draft':done(p)===p.rows.length?'Delivered':'Confirmed'}
-const badge=s=>`<span class="pill ${({Conflict:'orange',Delivered:'green',Confirmed:'blue'})[s]||''}">${s}</span>`
+function state(p){return conflicts(d,p).length?'Conflict':!p.live?'Draft':done(p)===p.rows.length?'Evidence submitted':'Confirmed'}
+const badge=s=>`<span class="pill ${({Conflict:'orange','Evidence submitted':'green',Confirmed:'blue'})[s]||''}">${s}</span>`
 function logo(p){
  let idx=['Linear','Figma','Notion','Stripe','Vercel','Slack'].indexOf(p.name)
  return `<span class="logo" style="${['background:#5754be;color:white','background:#181818','background:white;border:1px solid #ccc;font: bold 20px Georgia','background:#655cff;color:white;font-size:22px','background:#161616;color:white','color:#852765;font-size:22px'][idx]||''}">${['◒','<svg width="14" height="21" viewBox="0 0 14 21">'+['#fa5030','#ff8579','#a560ff','#19baff','#11ce8a'].map((c,i)=>'<circle cx="'+(3.5+i%2*7)+'" cy="'+(3.5+7*Math.floor(i/2))+'" r="3.5" fill="'+c+'"/>').join('')+'</svg>','N','s','▲','✣'][idx]||esc(p.name[0].toUpperCase())}</span>`
 }
 function table(){
- let arr=d.people.filter(p=>(!delivery||(delivery==='Delivered'?done(p)>0:done(p)<p.rows.length))&&(p.name+' '+p.tier).toLowerCase().includes(query.toLowerCase())&&(!filter||filter===state(p)))
- $('#body').innerHTML=arr.map(p=>`<tr data-p="${p.id}"><td><button class="plain name" style="padding:0"><span>${logo(p)}</span><span class="cut">${esc(p.name)}</span></button></td><td class="compact">${esc(p.tier)}</td><td>${badge(state(p))}</td><td><div class="row"><progress class="compact" value="${done(p)}" max="${p.rows.length}"></progress><small>${done(p)} / ${p.rows.length}</small></div></td><td class="compact muted">${esc(p.rows.filter(r=>!r.proof&&r.due).map(r=>r.due).sort()[0]||'—')}</td><td class="muted">${icon('arrow',14)}</td></tr>`).join('')||'<tr><td colspan="6">No sponsors here yet. Add one or clear your filters.</td></tr>'
+ let arr=d.people.filter(p=>(!delivery||p.live&&(delivery==='Evidence submitted'?done(p)>0:done(p)<p.rows.length))&&(p.name+' '+p.tier).toLowerCase().includes(query.toLowerCase())&&(!filter||filter===state(p)))
+ $('#body').innerHTML=arr.map(p=>`<tr data-p="${p.id}"><td><button class="plain name" style="padding:0"><span>${logo(p)}</span><span class="cut">${esc(p.name)}</span></button></td><td class="compact">${esc(p.tier)}</td><td>${badge(state(p))}</td><td>${!p.live?`<small>${p.rows.length} proposed</small>`:`<div class="row"><progress aria-label="Evidence submitted" class="compact" value="${done(p)}" max="${p.rows.length}"></progress><small>${done(p)} / ${p.rows.length}</small></div>`}</td><td class="compact muted">${esc(p.rows.filter(r=>!r.proof&&r.due).map(r=>r.due).sort()[0]||'—')}</td><td class="muted">${icon('arrow',14)}</td></tr>`).join('')||'<tr><td colspan="6">'+(d.people.length?'No matching sponsors. Clear search and filters.':'No sponsors yet. Add a sponsor or use Connect Claude to create a draft.')+'</td></tr>'
 }
 function render(){
- let rows=d.people.flatMap(p=>p.rows),held=availability(d),count=d.people.filter(p=>state(p)==='Conflict').length
+ let totals=summary(d),rows=d.people.filter(p=>p.live).flatMap(p=>p.rows),held=availability(d),count=d.people.filter(p=>state(p)==='Conflict').length
  let nav=(v)=>btn('nav:'+v,v,'',v===view?'on':'')
  let mcp=d.log.find(l=>l.note.startsWith('MCP draft'))
  app.className=''
  app.innerHTML=`<div class="top"><div class="bar"><div class="brandbar"><span class="mark">${icon('lock',17)}</span>SPONSORLOCK</div><div class="navline">${['Overview','Sponsors','Inventory','Activity'].map(nav).join('')}</div><div class="left">${btn('console','Console')}${btn('connect','Connect Claude','','violet')}</div></div></div>
- <main><div class="content"><div class="row space wrap"><div class="row">${btn('events','Events ↓','','kicker')}<span class="statusline"><i class="dot" id="dot"></i><span id="sync">Saved</span></span></div><div class="row">${btn('refresh','Sync','history','plain')}${btn('new','New event','plus','plain')}</div></div>
+ <main><div class="content">${d.sample||(!('sample' in d)&&d.people.some(p=>p.rows.some(r=>r.proof==='https://example.org/'))&&d.event==='BuildCon 2027')?'<div class="box row space wrap"><b>Demo workspace · Sponsors and evidence links are illustrative.</b>'+btn('new','Start empty event')+'</div>':''}<div class="row space wrap"><div class="row">${btn('events','Events ↓','','kicker')}<span class="statusline"><i class="dot" id="dot"></i><span id="sync" role="status">Saved</span></span></div><div class="row">${btn('refresh','Sync','history','plain')}${btn('new','New event','plus','plain')}</div></div>
  <div class="titleline row space wrap"><div class="row"><h1>${esc(view==='Overview'?d.event:view)}</h1>${view==='Overview'?btn('rename','','edit','plain muted'):'<small class="cut">'+esc(d.event)+'</small>'}</div>${btn('add','Add sponsor','plus','dark')}</div>
-  ${view==='Overview'?`<div class="stats">${[['users','Sponsors',d.people.length],['list','Deliverables',rows.length],['check','Delivered',rows.filter(r=>r.proof).length],['history','Remaining',rows.filter(r=>!r.proof).length]].map(([k,t,n])=>'<button data-a="metric:'+t+'" class="stat"><span>'+icon(k,16)+t+'</span><b>'+n+'</b></button>').join('')}</div><div class="tape"><strong>&gt;_ MCP</strong><span>${mcp?esc(mcp.note)+' · '+new Date(mcp.time).toLocaleTimeString():'Waiting for the first draft from a connected client.'}</span>${btn(mcp?'nav:Activity':'connect',mcp?'View log ↗':'Set up ↗','','plain')}</div>`:'<br>'}
- ${['Overview','Sponsors'].includes(view)?`<div class="row space wrap"><h2>${view==='Overview'?'Sponsors':delivery?delivery+' items by sponsor':'All records'}</h2><div class="row tools"><div class="search">${icon('search')}<input id="q" placeholder="Search sponsors" value="${esc(query)}"></div><select style="width:auto" aria-label="Filter status" id="filter"><option value="">All statuses</option>${['Confirmed','Draft','Delivered','Conflict'].map(s=>'<option '+(filter===s?'selected':'')+'>'+s+'</option>').join('')}</select></div></div>${count?'<p class="orange">'+count+' sponsor(s) need a different slot.</p>':''}<div class="scroll"><table><thead><tr><th>Sponsor</th><th class="compact">Tier</th><th>Status</th><th>Delivery</th><th class="compact">Next due</th><th></th></tr></thead><tbody id="body"></tbody></table></div>`:view==='Inventory'?'<p>Each exclusive slot can be confirmed once. Drafts do not reserve inventory.</p>'+slots.map(s=>'<div class="box row space"><b>'+s+'</b>'+esc(held[s]||'Available')+'</div>').join(''):d.log.map(l=>'<div class="box row space wrap">'+esc(l.note)+'<small>'+new Date(l.time).toLocaleString()+'</small></div>').join('')}
+  ${view==='Overview'?`<p>${totals.draft_sponsors} drafts · ${totals.proposed_items} proposed items excluded from confirmed commitments. Evidence links are unverified.</p><div class="stats">${[['users','Sponsors',d.people.length],['list','Confirmed items',rows.length],['check','Evidence submitted',rows.filter(r=>r.proof).length],['history','Remaining',rows.filter(r=>!r.proof).length]].map(([k,t,n])=>'<button data-a="metric:'+t+'" class="stat"><span>'+icon(k,16)+t+'</span><b>'+n+'</b></button>').join('')}</div><div class="tape"><strong>&gt;_ MCP</strong><span>${mcp?esc(mcp.note)+' · '+new Date(mcp.time).toLocaleTimeString():'Waiting for the first draft from a connected client.'}</span>${btn(mcp?'nav:Activity':'connect',mcp?'View log ↗':'Set up ↗','','plain')}</div>`:'<br>'}
+ ${['Overview','Sponsors'].includes(view)?`<div class="row space wrap"><h2>${view==='Overview'?'Sponsors':delivery?delivery+' items by sponsor':'All records'}</h2><div class="row tools"><div class="search">${icon('search')}<input id="q" aria-label="Search sponsors" placeholder="Search sponsors" value="${esc(query)}"></div><select style="width:auto" aria-label="Filter status" id="filter"><option value="">All statuses</option>${['Confirmed','Draft','Evidence submitted','Conflict'].map(s=>'<option '+(filter===s?'selected':'')+'>'+s+'</option>').join('')}</select></div></div>${count?'<p class="orange">'+count+' sponsor(s) need a different slot.</p>':''}<div class="scroll"><table><thead><tr><th>Sponsor</th><th class="compact">Tier</th><th>Status</th><th>Evidence</th><th class="compact">Next due</th><th></th></tr></thead><tbody id="body"></tbody></table></div>`:view==='Inventory'?'<p>Each exclusive slot can be confirmed once. Drafts do not reserve inventory.</p>'+slots.map(s=>'<div class="box row space"><b>'+s+'</b>'+esc(held[slotIds[slots.indexOf(s)]]||'Available')+'</div>').join(''):d.log.map(l=>'<div class="box row space wrap">'+esc(l.note)+'<small>'+new Date(l.time).toLocaleString()+'</small></div>').join('')}
  </div></main>`
  if($('#body')){table();$('#q').oninput=e=>{query=e.target.value;table()};$('#filter').onchange=e=>{filter=e.target.value;table()}}
 }
-function open(title,html){modal.innerHTML='<div class="row space"><h2>'+esc(title)+'</h2>'+btn('close','','x','plain')+'</div><br>'+html+'<div role="alert" id="error"></div>';if(!modal.open)modal.showModal()}
+function open(title,html){modal.innerHTML='<div class="row space"><h2 id="dialogTitle">'+esc(title)+'</h2>'+btn('close','','x','plain')+'</div><br>'+html+'<div role="alert" id="error"></div>';if(!modal.open)modal.showModal()}
 function input(label,id,v='',type='text'){return `<label>${label}<input type="${type}" id="${id}" value="${esc(v)}"></label>`}
 function row(r={}){
  let el=document.createElement('div');el.className='box task'
- el.innerHTML=`<div class="row formrow"><label style="flex:1.5">Benefit<input list="options" class="benefit" value="${esc(r.name)}" placeholder="Choose or type"></label>${input('Owner','owner',r.owner)}${input('Due date','due',r.due,'date')}${btn('remove','','x','plain')}</div><div class="warning orange"></div><div style="margin-top:8px">${input('Proof link · HTTPS marks delivery','proof',r.proof,'url')}</div>`
+ el.innerHTML=`<div class="row formrow"><label style="flex:1.5">Benefit<input list="options" class="benefit" value="${esc(r.name)}" placeholder="Choose or type"></label>${input('Owner','owner',r.owner)}${input('Due date','due',r.due,'date')}${btn('remove','','x','plain')}</div><small class="match"></small><div role="alert" class="warning orange"></div><div style="margin-top:8px">${input('Evidence URL · HTTPS, unverified','proof',r.proof,'url')}</div>`
  for(let i of el.querySelectorAll('[id]')){i.className=i.id;i.removeAttribute('id')}
  $('#rows').append(el);el.querySelector('.benefit').oninput=warnings;warnings()
 }
 function warnings(){
- let held=availability(d,pid)
+ const held=availability(d,pid),seen=new Set()
  document.querySelectorAll('.task').forEach(el=>{
- let name=slots.find(s=>el.querySelector('.benefit').value.toLowerCase().includes(s.toLowerCase()))
- el.querySelector('.warning').textContent=held[name]?name+' is reserved by '+held[name]+'. Available: '+(slots.filter(s=>!held[s]).join(', ')||'none'):''
+ const match=placement(el.querySelector('.benefit').value),id=match.id
+ const name=slots[slotIds.indexOf(id)]
+ el.querySelector('.warning').textContent=match.error||(seen.has(id)?'Duplicate placement. Use one row for '+name+'.':held[id]?name+' is reserved by '+held[id]+'. Available: '+slots.filter((s,i)=>!held[slotIds[i]]).join(', '):'')
+ el.querySelector('.match').textContent=id?'Exclusive slot · '+name:''
+ if(id)seen.add(id)
  })
 }
 function edit(p){
  pid=p?.id
- open(p?'Edit sponsor':'Add sponsor',`<div class="row">${input('Sponsor name','name',p?.name)}${input('Tier','tier',p?.tier||'Partner')}</div><hr><div class="row space"><h3>Deliverables</h3>${btn('row','Add item','plus')}</div><p>Opening stage, Closing stage, Keynote and Premium booth are exclusive. Use one row per placement.</p><datalist id="options">${choices.map(s=>'<option>'+s+'</option>').join('')}</datalist><div id="rows"></div>${btn('row','Add deliverable','plus','plain')}
+ open(p?'Edit sponsor':'Add sponsor',`<div class="row">${input('Sponsor name','name',p?.name)}${input('Tier','tier',p?.tier||'Partner')}</div><hr><div class="row space"><h3>Deliverables</h3>${btn('row','Add item','plus')}</div><p>Opening stage, Closing stage, Keynote and Premium booth are exclusive. Use one row per placement.</p><datalist id="options">${choices.map(s=>'<option>'+s+'</option>').join('')}</datalist><div id="rows"></div><div id="recovery"></div>${btn('row','Add deliverable','plus','plain')}
  ${p?.live?'<hr><h3>Sponsor portal</h3><p>Anyone with this link can see this sponsor’s saved deliverables and evidence.</p>'+(p.share?'<div class="row wrap"><a class="btn" target="_blank" rel="noopener" href="'+share(p)+'">Preview</a>'+btn('copyShare','Copy link')+btn('revoke','Revoke','', 'danger')+'</div>':btn('share','Create read-only link','link')):''}
  <footer>${p?btn('delete','Remove','','plain danger'):''}${btn('draft',p?.live?'Move to draft':'Save draft')}${btn('confirm',p?.live?'Save changes':'Confirm sponsor','check','dark')}</footer>`)
  for(let r of p?.rows||[{}])row(r)
@@ -219,13 +274,13 @@ function edit(p){
 }
 async function copy(s){try{await navigator.clipboard.writeText(s);toast('Copied')}catch{prompt('Copy this value',s)}}
 const promptText=()=> 'Use SponsorLock to add Nexus Cloud as a title sponsor for '+d.event+' with Opening stage and two LinkedIn posts. Use workspace '+code()+'. Return the full review URL.'
-function connect(){open('Connect Claude',`<div class="box">${d.log.some(l=>l.note.startsWith('MCP draft'))?'MCP activity recorded for this event.':'No MCP drafts received yet.'} Only Claude can show whether your account is currently connected.</div><p>In Claude, open Settings → Connectors → Add custom connector. Name it SponsorLock and paste this URL. Choose no sign-in if prompted.</p><div class="box"><code>${location.origin}/connector</code><br><br>${btn('url','Copy MCP URL','link')}</div><p>Enable SponsorLock in a new chat. Use this prompt for the current event, then open the review link Claude returns.</p><div class="box">${esc(promptText())}<br><br>${btn('prompt','Copy prompt')}</div><small>This prompt includes your private edit code. Only share it with your own Claude session. Omit the code to create a separate event. Use fictional data for testing.</small><footer>${btn('smoke','Run isolated demo test')}${btn('test','Test MCP endpoint')}${btn('close','Done','','dark')}</footer>`)}
+function connect(){open('Connect Claude',`<div class="box">${d.log.some(l=>l.note.startsWith('MCP draft'))?'MCP activity recorded for this event.':'No MCP drafts received yet.'} Only Claude can show whether your account is currently connected.</div><p>In Claude, open Explore → Plugins → Your plugins → Add → Add custom connector. In older layouts use Settings → Connectors. Paste this URL, choose Continue, verify SponsorLock and choose Add. Choose no sign-in if prompted.</p><div class="box"><code>${location.origin}/connector</code><br><br>${btn('url','Copy MCP URL','link')}</div><p>Enable SponsorLock in a new chat. Use this prompt for the current event, then open the review link Claude returns.</p><div class="box">${esc(promptText())}<br><br>${btn('prompt','Copy prompt')}</div><small>This prompt includes your private edit code. Only share it with your own Claude session. Omit the code to create a separate event. Use fictional data for testing.</small><footer>${btn('smoke','Run isolated demo test')}${btn('test','Test MCP endpoint')}${btn('close','Done','','dark')}</footer>`)}
 async function load(){
  modal.close();let [,token,a,b]=location.hash.match(/^#(edit|view)\/([^/]+)(?:\/(.+))?$/)||[]
  guest=token==='view';d=null
  if(guest){
  let p=await api({op:'guest',id:a,token:b})
- app.className='guest';app.innerHTML=brand+hero+'<h1>'+esc(p.name)+'</h1><p>'+esc(p.event)+' · '+esc(p.tier)+' · Read only</p><h2>'+done(p)+' of '+p.rows.length+' delivered</h2>'+p.rows.map(r=>'<div class="box row space wrap"><div><b>'+esc(r.name)+'</b><br><small>'+esc(r.due)+'</small></div>'+(r.proof?'<a class="btn" target="_blank" rel="noreferrer" href="'+esc(r.proof)+'">View evidence ↗</a>':badge('Pending'))+'</div>').join('');return
+ app.className='guest';app.innerHTML=brand+hero+'<h1>'+esc(p.name)+'</h1><p>'+esc(p.event)+' · '+esc(p.tier)+' · Read only</p><h2>'+done(p)+' of '+p.rows.length+' with evidence submitted</h2><p>Links are provided by the organizer and have not been verified.</p>'+p.rows.map(r=>'<div class="box row space wrap"><div><b>'+esc(r.name)+'</b><br><small>'+esc(r.due)+'</small></div>'+(r.proof?'<a class="btn" target="_blank" rel="noreferrer" href="'+esc(r.proof)+'">View evidence ↗</a>':badge('Pending'))+'</div>').join('');return
  }
  delivery=query=filter='';let saved=a||historyList[0]?.code
  if(!saved)return save({op:'start',event:'BuildCon 2027',sample:true})
@@ -233,7 +288,7 @@ async function load(){
  if(b){let p=d.people.find(x=>x.id===b);if(p)edit(p)}
 }
 function showTasks(){
- open('All deliverables',d.people.flatMap(p=>p.rows.map(r=>'<button style="width:100%" class="box row space" data-p="'+p.id+'"><span>'+esc(p.name)+' / '+esc(r.name)+'</span>'+badge(r.proof?'Delivered':'Pending')+'</button>')).join('')||'Add a sponsor to start tracking benefits.')
+ open('Confirmed deliverables',d.people.filter(p=>p.live).flatMap(p=>p.rows.map(r=>'<button style="width:100%" class="box row space" data-p="'+p.id+'"><span>'+esc(p.name)+' / '+esc(r.name)+'</span>'+badge(r.proof?'Evidence submitted':'Pending')+'</button>')).join('')||'Confirm a sponsor to start tracking commitments.')
 }
 function consolePanel(){
  open('Event console','<div id="out" class="console"></div><form id="cmd" class="row"><input aria-label="Command" placeholder="Try inventory or find Linear" autocomplete="off"><button>Run ↵</button></form>')
@@ -245,13 +300,13 @@ function consolePanel(){
  if(q==='add')return edit()
  if(q==='claude')return connect()
  if(q==='tasks')return showTasks()
- let lines=q==='inventory'?slots.map(s=>s+' / '+(h[s]||'Available')):q==='log'?d.log.slice(0,8).map(x=>x.note):q.startsWith('find ')?d.people.filter(p=>p.name.toLowerCase().includes(q.slice(5))).map(p=>p.name+' / '+state(p)+' / '+done(p)+' of '+p.rows.length):['Commands: inventory, tasks, find NAME, log, add, claude']
+ let lines=q==='inventory'?slots.map(s=>s+' / '+(h[slotIds[slots.indexOf(s)]]||'Available')):q==='log'?d.log.slice(0,8).map(x=>x.note):q.startsWith('find ')?d.people.filter(p=>p.name.toLowerCase().includes(q.slice(5))).map(p=>p.name+' / '+state(p)+' / '+done(p)+' of '+p.rows.length):['Commands: inventory, tasks, find NAME, log, add, claude']
  out.textContent='> '+q+'\n'+(lines.join('\n')||'No matching sponsors');field.select()
  }
 }
 async function act(a,t){
  let p=d?.people.find(x=>x.id===pid)
- if(a.startsWith('metric:')){view='Sponsors';let m=a.slice(7);delivery=['Remaining','Delivered'].includes(m)?m:'';query=filter='';render();if(m==='Deliverables')showTasks();return}
+ if(a.startsWith('metric:')){view='Sponsors';let m=a.slice(7);delivery=['Remaining','Evidence submitted'].includes(m)?m:'';query=filter='';render();if(m==='Confirmed items')showTasks();return}
  if(a.startsWith('nav:')){view=a.slice(4);delivery=query=filter='';render();return}
  switch(a){
  case 'console':consolePanel();break
@@ -288,18 +343,35 @@ async function act(a,t){
  let guest={op:'guest',id,token:link.p.share}
  if((await api(guest)).rows[0].name!=='Closing stage')throw Error('Portal failed')
  await api({...base,op:'revoke',pid:saved.p.id,rev:link.d.rev})
- let blocked=await api(guest).then(()=>false,()=>true)
+ let blocked=await api(guest).then(()=>false,e=>e.status===404&&e.message==='This link has been revoked or expired.')
  if(!blocked)throw Error('Revocation failed')
  toast('Passed · MCP creation, confirmation, conflict, edit, evidence, portal and revocation. This was a protocol test, not a Claude session.');break}
  case 'test':{
  let r=await fetch('/connector',{method:'POST',headers:{'Content-Type':'application/json','Accept':'application/json, text/event-stream'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})})
  let tools=(await r.json()).result.tools
  toast('Endpoint ready · '+tools.length+' tools found. Connect in Claude to finish.');break}
- case 'refresh':await load();toast('Workspace refreshed');break
+ case 'refresh':{let next=(await api({op:'read',id:d.id,key})).d;if(d.id===next.id&&d.rev<=next.rev&&!modal.open){d=next;remember();render();toast('Workspace refreshed')}break}
  case 'rename':case 'new':open(a==='new'?'New event':'Rename event',input('Event name','event',a==='new'?'':d.event)+'<footer>'+btn(a==='new'?'start':'change','Save','','dark')+'</footer>');break
  case 'start':case 'change':view='Overview';query=filter='';await save({op:a==='start'?'start':'rename',event:$('#event').value});break
  case 'row':row();$('#rows').lastChild.querySelector('input').focus();break
- case 'remove':t.closest('.task').remove();break
+ case 'remove':t.closest('.task').remove();warnings();break
+ case 'reconcile':{
+ const next=(await api({op:'read',id:d.id,key})).d
+ const old=d.people.find(x=>x.id===pid),remote=next.people.find(x=>x.id===pid)
+ if(pid&&!remote){toast('This sponsor was removed. Copy your edits before closing.');return}
+ if(pid&&JSON.stringify(old)!==JSON.stringify(remote)){
+ const details=document.createElement('pre');details.style.whiteSpace='pre-wrap'
+ details.textContent=JSON.stringify({sponsor:remote.name,tier:remote.tier,confirmed:remote.live,items:remote.rows},null,2)
+ $('#recovery').replaceChildren('A teammate changed this sponsor. Compare the saved values below with your form. Keeping your form replaces these values only on your next save.',details)
+ $('#recovery').insertAdjacentHTML('beforeend',btn('keep','Keep my form')+btn('latest','Use saved version'))
+ pending=next;return
+ }
+ d=next;remember();render();warnings();$('#recovery').replaceChildren();toast('Latest reservations loaded. Review your entries and save again.');break}
+ case 'keep':case 'latest':{
+ d=pending;remember();render()
+ if(a==='latest')edit(d.people.find(x=>x.id===pid))
+ else{warnings();$('#recovery').replaceChildren();toast('Your edits are preserved. Review and save again.')}
+ break}
  case 'confirm':case 'draft':{
  if(a==='draft'&&p?.live&&!confirm('Release reservations and revoke the sponsor link?'))return
  let rows=[...document.querySelectorAll('.task')].map(el=>{let [name,owner,due,proof]=[...el.querySelectorAll('input')].map(i=>i.value);return {name,owner,due,proof}})
@@ -320,7 +392,11 @@ document.onclick=async e=>{
  if(tr)return edit(d.people.find(p=>p.id===tr.dataset.p))
  if(!t)return
  t.disabled=true
- try{await act(t.dataset.a,t)}catch(err){toast(err.message)}finally{t.disabled=false}
+ try{await act(t.dataset.a,t)}catch(err){
+ if(err.status===409&&$('#recovery')&&/Workspace updated|saved first/.test(err.message)){
+ $('#recovery').innerHTML=btn('reconcile','Compare latest changes');$('#recovery').scrollIntoView({block:'center'});toast('A newer version exists. Your edits are still here.')
+ }else toast(err.message)
+ }finally{t.disabled=false}
 }
 function boot(){load().catch(err=>{app.className='guest';app.innerHTML=brand+'<h2>'+esc(err.message)+'</h2><a href="/">Open workspace</a>'})}
 async function sync(){
@@ -330,7 +406,8 @@ async function sync(){
  try{
  let next=(await api({op:'read',id:d.id,key})).d
  if(d!==prev||guest||modal.open)return
- if(next.rev>d.rev&&document.activeElement!==$('#q')){d=next;remember();render();toast('New workspace changes synced')}
+ if(next.rev>d.rev&&document.activeElement===$('#q')){$('#sync').textContent='Changes available · use Sync';$('#dot').style.background='#e88';return}
+ if(next.rev>d.rev){d=next;remember();render();toast('New workspace changes synced')}
  $('#sync').textContent='Synced '+new Date().toLocaleTimeString();$('#dot').style.background='#4ec381'
  }catch{if($('#sync')){$('#sync').textContent='Sync paused';$('#dot').style.background='#e88'}}
  finally{syncing=false}
