@@ -13,7 +13,7 @@ let rpc=(method,params,status)=>send('/connector',{jsonrpc:'2.0',id:1,method,par
 assert.equal((await rpc('initialize',{protocolVersion:'2025-06-18'})).result.protocolVersion,'2025-06-18')
 await rpc('notifications/initialized',{},202)
 assert.equal((await rpc('tools/list')).result.tools.length,3)
-let create=async(sponsor,workspace)=>JSON.parse((await rpc('tools/call',{name:'create_sponsor_draft',arguments:{sponsor,workspace,event:'BuildCon',deliverables:[{name:'Opening stage branding'}]}})).result.content[0].text)
+let create=async(sponsor,workspace)=>JSON.parse((await rpc('tools/call',{name:'create_sponsor_draft',arguments:{sponsor,workspace,request_id:workspace?undefined:crypto.randomUUID(),event:'BuildCon',deliverables:[{name:'Opening stage branding'}]}})).result.content[0].text)
 let a=await create('Nexus'),[id,key]=a.workspace.split('.'),base={id,key},get=async()=>(await api({...base,op:'read'})).d
 assert.equal((await create('Nexus',a.workspace)).review_url,a.review_url)
 assert.equal((await get()).people.length,1)
@@ -105,3 +105,57 @@ for(const [term,alias] of [['Opening stage','OPENING__STAGE'],['Closing stage','
 assert(html.includes('Compare latest changes')&&html.includes('Changes available')&&html.includes('Demo workspace'))
 assert(!html.includes('HTTPS marks delivery'))
 console.log('PASS: audit regression cases for aliases, descriptions, ambiguity, mismatch, keyed retries, concurrent edits, reporting, dates, limits, privacy and release.')
+
+// Second independent audit: exercise the same inputs over both write paths.
+const countEvents=()=>sqlite.prepare('select count(*) as n from events').get().n
+const beforeMissing=countEvents()
+await draft({...request,request_id:undefined},/request_id/)
+await draft({...request,request_id:undefined},/request_id/)
+assert.equal(countEvents(),beforeMissing)
+const specs=(await rpc('tools/list')).result.tools[0].inputSchema
+assert.deepEqual(specs.properties.deliverables.items.properties.placement_id.enum,['opening_stage','closing_stage','keynote','premium_booth','none'])
+const examples=['Opening stage sponsorship with recording','Opening stage sponsor + highlights','Opening stage sponsor and recap post']
+for(const [i,name] of examples.entries()){
+ const claimed=await draft({...target,sponsor:'Applicant '+i,deliverables:[{name}]})
+ assert.equal(claimed.deliverables[0].name,name)
+ assert.equal(claimed.deliverables[0].placement_id,'opening_stage')
+ assert.match(claimed.conflicts[0],/Nexus Cloud/)
+ const current=await inspect()
+ const proposal={...auth,op:'save',pid:current.people[0].id,name:'Applicant '+i,rev:current.rev,live:true}
+ await api({...proposal,rows:[{name}]},409)
+ await api({...proposal,rows:[{name,placement_id:'none'}]},400)
+}
+for(const desc of ['Opening and closing stages','Opening & closing stages','closing/opening stages','Opening stages and premium booths']){
+ await draft({...target,deliverables:[{name:desc,placement_id:'opening_stage'}]},/separate row/)
+ await api({...auth,op:'save',name:'Combo',live:true,rev:(await inspect()).rev,rows:[{name:desc}]},400)
+}
+const support=['Keynote speaker bio','Premium booth setup instructions','Keynote recap post','Recording of Opening stage']
+const bios=await draft({...target,sponsor:'Editorial',deliverables:support.map(name=>({name}))})
+assert.deepEqual(bios.deliverables.map(r=>r.placement_id),[null,null,null,null])
+const confirmedSupport=await api({...auth,op:'save',name:'Editorial',pid:(await inspect()).people[0].id,rev:(await inspect()).rev,live:true,rows:bios.deliverables})
+assert.deepEqual((await tool('check_availability',{workspace:original.workspace})).reserved,{'Opening stage':'Nexus Cloud'})
+const special={...auth,op:'save',name:'Operations',rev:confirmedSupport.d.rev,live:true}
+await api({...special,rows:[{name:'Opening stage banner'}]},400)
+await api({...special,rows:[{name:'Opening stage banner',placement_id:'opening_stage'}]},409)
+await api({...special,rows:[{name:'Opening stage banner',placement_id:'wrong'}]},400)
+const banner=await api({...special,rows:[{name:'Opening stage banner',placement_id:'none'}]})
+assert.equal(banner.p.rows[0].placement_id,null)
+const manual=await draft({...target,sponsor:'Summit',deliverables:[{name:'Lead partner rights',placement_id:'keynote'}]})
+assert.equal(manual.deliverables[0].placement_id,'keynote')
+const draftState=await inspect()
+const choose={...auth,op:'save',name:'Summit',pid:draftState.people[0].id,rev:draftState.rev,live:true}
+const reserve=await api({...choose,rows:manual.deliverables})
+const rename=await api({...choose,rev:reserve.d.rev,rows:[{name:'New description'}]})
+assert.equal(rename.p.rows[0].placement_id,'keynote')
+assert.equal((await tool('check_availability',{workspace:original.workspace})).reserved.Keynote,'Summit')
+const move=await api({...choose,rev:rename.d.rev,rows:[{name:'New description',placement_id:'premium_booth'}]})
+assert.deepEqual((await tool('check_availability',{workspace:original.workspace})).reserved,{'Opening stage':'Nexus Cloud','Premium booth':'Summit'})
+await api({...choose,rev:move.d.rev,rows:[{name:'New description',placement_id:'none'}]})
+assert.deepEqual((await tool('check_availability',{workspace:original.workspace})).reserved,{'Opening stage':'Nexus Cloud'})
+for(const [name,alias] of [['Opening stage','OPENING  STAGE'],['Closing stage','CLOSING__STAGE'],['Premium booth','PREMIUM   BOOTH'],['Keynote','KEYNOTE']]){
+ const event=await api({op:'start',event:name})
+ const base={id:event.d.id,key:event.key,op:'save',live:true}
+ await api({...base,rev:1,name:'Owner',rows:[{name}]})
+ await api({...base,rev:2,name:'Challenger',rows:[{name:alias}]},409)
+}
+console.log('PASS: six second-audit phrases, private request ID enforcement, ambiguous rights, explicit slot selection, title edits, reassignment and release.')

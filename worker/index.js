@@ -6,19 +6,51 @@ const slotIds=['opening_stage','closing_stage','keynote','premium_booth']
 function normalized(value){
  return value.normalize('NFKC').toLowerCase().replace(/[\u200b-\u200d\ufeff]/g,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim()
 }
+// Suggestions apply on entry only. Inventory never reparses saved descriptions.
 function placement(name){
  const text=normalized(name)
  const matches=slotIds.filter(id=>{
   const part=id.replace('_',' ')
-  return (' '+text+' ').includes(' '+part+' ')||(' '+text+' ').includes(' '+part.replace(' ','')+' ')
+  return [part,part.replace(' ','')].some(term=>new RegExp('(?:^| )'+term+'s?(?: |$)').test(text))
  })
- if(matches.length>1||/\b(opening (and )?closing|closing (and )?opening) stage\b/.test(text))return {error:'Use a separate row for each exclusive placement.'}
+ if(matches.length>1||/\b(opening (?:and |or )?closing|closing (?:and |or )?opening) stages?\b/.test(text))
+  return {error:'Use a separate row for each exclusive placement. Split the benefits before saving.'}
  if(!matches.length)return {id:null}
  const id=matches[0]
- if(/\b(recap|summary|highlights|recording|transcript)\b/.test(text)&&! /\b(rights|exclusive|branding|slot|reservation)\b/.test(text))return {id:null}
+ const commitment=/\b(?:sponsors?|sponsorships?|rights|exclusive|branding|slots?|reservation|booking|naming rights|access|allocation)\b/.test(text)
+ const support=/\b(?:recap|summary|highlights|recording|transcript|bio|biography|instructions|checklist|guidelines|brief|notes|documents|schedule|photos|social post)\b/.test(text)
+ if(support&&!commitment)return {id:null}
+ if(!commitment&&/\b(?:banner|poster|signage design|artwork|graphic|logo)\b/.test(text))return {id:null,uncertain:true}
  return {id}
 }
-function slotId(r){return placement(r.name).id}
+function resolvePlacement(name,choice){
+ const suggestion=placement(name)
+ if(suggestion.error)return suggestion
+ if(choice===undefined){
+  if(suggestion.uncertain)return {error:'Select the placement or choose No exclusive placement for supporting work.'}
+  return suggestion
+ }
+ const id=choice==='none'?null:choice
+ if(id!==null&&!slotIds.includes(id))return {error:'Select a valid placement.'}
+ if(suggestion.id&&suggestion.id!==id)return {error:'The description names '+slots[slotIds.indexOf(suggestion.id)]+'. Match the placement or clarify the description.'}
+ return {id}
+}
+function slotId(r){return slotIds.includes(r.placement_id)?r.placement_id:null}
+function upgrade(d){
+ for(const p of d.people)for(const r of p.rows){
+  if(!Object.hasOwn(r,'placement_id'))r.placement_id=placement(r.name).id??null
+ }
+ return d
+}
+function examplePrompt(d,code){
+ const names=new Set(d.people.map(p=>p.name.trim().toLowerCase()))
+ let name=['Nexus Cloud','Meridian Labs','Cedar Works','Orbit Systems'].find(n=>!names.has(n.toLowerCase()))
+ for(let i=1;!name;i++)if(!names.has('demo partner '+i))name='Demo Partner '+i
+ const held=availability(d)
+ const i=slotIds.findIndex(id=>!held[id])
+ const items=i<0?'a newsletter and a workshop':slots[i]+' (placement_id '+slotIds[i]+') and a newsletter'
+ return 'Use SponsorLock to add '+name+' as a Silver sponsor for '+JSON.stringify(d.event)+' with '+items+'. Reuse workspace '+code+'. Leave it in draft and return the full clickable review URL.'
+}
 function summary(d){
  const live=d.people.filter(p=>p.live).flatMap(p=>p.rows),drafts=d.people.filter(p=>!p.live)
  return {confirmed_items:live.length,evidence_submitted:live.filter(r=>r.proof).length,draft_sponsors:drafts.length,proposed_items:drafts.reduce((n,p)=>n+p.rows.length,0)}
@@ -27,11 +59,16 @@ async function digest(value){
  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(value))
  return Array.from(new Uint8Array(bytes),x=>x.toString(16).padStart(2,'0')).join('')
 }
-function items(rows){
+function items(rows,previous=[]){
  check(Array.isArray(rows)&&rows.length&&rows.length<=40,'Add between 1 and 40 deliverables.')
  const seen=new Set()
- return rows.map(r=>{
- const name=str(r.name,500),match=placement(name)
+ return rows.map((r,index)=>{
+ check(r&&typeof r==='object','Each benefit needs a description.')
+ const name=str(r.name,500)
+ const prior=previous[index]
+ // A legacy client must explicitly describe a change to an existing slot.
+ const choice=r.placement_id===undefined&&prior&&slotId(prior)?slotId(prior):r.placement_id
+ const match=resolvePlacement(name,choice)
  check(!match.error,match.error)
  if(match.id){check(!seen.has(match.id),'Only one '+slots[slotIds.indexOf(match.id)]+' is available.');seen.add(match.id)}
  let proof=r.proof?str(r.proof,1000):''
@@ -63,14 +100,15 @@ async function replay(db,id,key,fingerprint){
 async function read(db,id,key,guest=false){
  let row=await db.prepare('SELECT * FROM events WHERE id=?').bind(id).first()
  check(row&&(guest||key===row.secret),'Workspace unavailable. Check your link.',404)
- return {...JSON.parse(row.data),id,rev:row.rev}
+ return upgrade({...JSON.parse(row.data),id,rev:row.rev})
 }
 async function change(db,a,key){
  let fresh=!a.id
  let d=fresh?{id:uuid(),event:str(a.event),people:[],log:[],rev:0}:await read(db,a.id,key)
  if(fresh)key=uuid()
  if(a.mcp&&!fresh)check(str(a.event).normalize('NFKC').toLowerCase().replace(/\s+/g,' ')===d.event.normalize('NFKC').toLowerCase().replace(/\s+/g,' '),'Workspace belongs to '+d.event+'. Check the event name or use another workspace.',409)
- if(fresh&&a.mcp&&a.request_id!==undefined){
+ if(fresh&&a.mcp){
+  check(a.request_id!==undefined,'No event created. Retry with this private request_id and reuse it for this operation only: '+uuid())
   check(typeof a.request_id==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(a.request_id),'Use a new private random UUID v4 as request_id.')
   const token=a.request_id.toLowerCase()
   d.id=await digest('event:'+token);key=await digest('editor:'+token)
@@ -86,7 +124,7 @@ async function change(db,a,key){
  note='Workspace created'
  }else if(a.op==='save'){
  check(!a.pid||p,'Sponsor not found',404)
- let name=str(a.name),rows=items(a.rows),tier=str(a.tier||'Partner',32)
+ let name=str(a.name),rows=items(a.rows,p?.live?p.rows:[]),tier=str(a.tier||'Partner',32)
  let other=d.people.find(x=>x.name.toLowerCase()===name.toLowerCase()&&x!==p)
  if(other&&a.mcp&&JSON.stringify(other.rows)===JSON.stringify(rows)&&other.tier===tier)return {d,key,p:other}
  check(!other,'This sponsor already exists. Edit the existing record.',409)
@@ -105,7 +143,7 @@ async function change(db,a,key){
  else check(false,'Confirm this sponsor first.')
  }
  d.log.unshift({note,time:Date.now()});d.log.length=Math.min(d.log.length,100)
- let {id,rev,...body}=d,data=JSON.stringify(body)
+ let {id,rev,...body}=upgrade(d),data=JSON.stringify(body)
  check(data.length<450000,'Workspace is full.')
  let result=await (fresh?db.prepare('INSERT OR IGNORE INTO events VALUES(?,?,1,?)').bind(id,key,data):db.prepare('UPDATE events SET rev=rev+1,data=? WHERE id=? AND rev=?').bind(data,id,rev)).run()
  if(fresh&&d.initial&&!result.meta.changes)return replay(db,id,key,d.initial.fingerprint)
@@ -115,7 +153,7 @@ async function change(db,a,key){
 }
 const field={type:'string'}, workspace={...field,description:'Private workspace code from Connect Claude or earlier tool response. Reuse for the same event.'}
 const tools=[
- {name:'create_sponsor_draft',description:'Only human confirmation reserves a placement. For a new event generate a private random UUID v4 request_id and reuse it on retries. Without a workspace a new event is created. Otherwise add to that workspace. Always return the full organizer review URL including its fragment. Never confirm or publish. Repeat rows for multiple posts.',inputSchema:{type:'object',properties:{workspace,request_id:{...field,description:'Optional secret random UUID v4 for first creation. Never use a public or predictable value. Never display this code.'},event:field,sponsor:field,tier:field,deliverables:{type:'array',minItems:1,maxItems:40,items:{type:'object',properties:{name:{...field,description:'Preserve the full original terms. Use one placement per row. Exclusive slots include '+slots.join(', ')+'. Other benefits are free text.'},owner:field,due:{...field,description:'YYYY-MM-DD or omit'}},required:['name']}}},required:['event','sponsor','deliverables']}},
+ {name:'create_sponsor_draft',description:'Only human confirmation reserves a placement. For a new event you MUST supply a private random UUID v4 request_id and reuse it on retries. Without a workspace a new event is created. Otherwise add to that workspace. Always return the full organizer review URL including its fragment. Never confirm or publish. Repeat rows for multiple posts.',inputSchema:{type:'object',properties:{workspace,request_id:{...field,description:'Required private random UUID v4 for first creation. Keep unchanged on retries. Never use a public or predictable value. Never display this code.'},event:field,sponsor:field,tier:field,deliverables:{type:'array',minItems:1,maxItems:40,items:{type:'object',properties:{name:{...field,description:'Preserve the full original terms. Use one placement per row. Exclusive slots include '+slots.join(', ')+'. Other benefits are free text.'},placement_id:{type:'string',enum:[...slotIds,'none'],description:'Explicit booking ID. Use none for supporting work including bios or setup instructions. Split combined benefits.'},owner:field,due:{...field,description:'YYYY-MM-DD or omit'}},required:['name']}}},required:['event','sponsor','deliverables']}},
  ...['check_availability','get_sponsor_status'].map((name,i)=>({name,description:i?'List sponsor fulfillment progress.':'Show reserved and available exclusive benefits.',inputSchema:{type:'object',properties:{workspace},required:['workspace']}}))]
 async function rpc(m,db,origin){
  let {id,method,params}=m
@@ -131,7 +169,7 @@ async function rpc(m,db,origin){
  if(name===tools[0].name){
  check(!a.workspace||eid&&key&&a.workspace.trim().split('.').length===2,'Invalid workspace code.')
  check(Array.isArray(a.deliverables),'Provide a list of deliverables.')
- let out=await change(db,{op:'save',id:eid,request_id:a.request_id,event:a.event,name:a.sponsor,tier:a.tier,rows:a.deliverables.map(({name,owner,due})=>({name,owner,due})),mcp:true},key)
+ let out=await change(db,{op:'save',id:eid,request_id:a.request_id,event:a.event,name:a.sponsor,tier:a.tier,rows:a.deliverables.map(({name,owner,due,placement_id})=>({name,owner,due,placement_id})),mcp:true},key)
  ;({d,key,p}=out)
  }else d=await read(db,eid,key)
  let held=availability(d),code=d.id+'.'+key
@@ -206,7 +244,8 @@ select,.search{height:33px;padding:5px 9px;font-size:12px}.search input{height:2
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 *:focus-visible{outline:3px solid #533fc8;outline-offset:3px}.task{overflow-wrap:anywhere}.stat span{white-space:normal;text-align:left}.task input{min-height:38px}.stat{min-width:0}#recovery pre{overflow-wrap:anywhere}
 @media(max-width:680px){.stat,.stat:last-child{padding:9px;gap:3px}.stat span svg{display:none}.stat span{max-width:98px}.pill{white-space:normal;display:inline-block}.task .formrow label{min-width:100%}.task input[type=date]{text-align:left;justify-content:start}.cut{max-width:78px}.box .row{flex-wrap:wrap}.content .statusline{display:inline-flex;font-size:9px}.bar .left{gap:4px}.brandbar{font-size:12px}.bar{gap:6px}.bar .left button{font-size:10px}.box input{font-size:16px}dialog{max-height:90dvh}.scroll{overflow-x:auto}.stat b{font-size:18px}.name{gap:4px}footer button{min-height:40px}}
-</style><body><div id="app" class="muted">Opening workspace…</div><dialog id="modal" aria-labelledby="dialogTitle"></dialog><div id="toast" role="status"></div><script>const slotIds=${JSON.stringify(slotIds)},normalized=${normalized},placement=${placement},slotId=${slotId},summary=${summary},slots=${JSON.stringify(slots)},choices=${JSON.stringify(choices)},availability=${availability},conflicts=${conflicts};(${client})();</script></body></html>`}
+ .placement-field{margin:10px 0 4px}.placement{display:block;width:100%;height:38px}.comparison table{table-layout:fixed;white-space:normal;background:white;margin:10px 0}.comparison td,.comparison th{padding:8px 5px;overflow-wrap:anywhere;white-space:normal;font-size:12px}.comparison th:first-child{width:24%}#recovery button{margin:5px}#recovery{overflow-wrap:anywhere}.warning:not(:empty){padding:6px;margin-top:4px}.task .match{display:block}
+</style><body><div id="app" class="muted">Opening workspace…</div><dialog id="modal" aria-labelledby="dialogTitle"></dialog><div id="toast" role="status"></div><script>const slotIds=${JSON.stringify(slotIds)},normalized=${normalized},placement=${placement},slotId=${slotId},summary=${summary},slots=${JSON.stringify(slots)},choices=${JSON.stringify(choices)},resolvePlacement=${resolvePlacement},examplePrompt=${examplePrompt},availability=${availability},conflicts=${conflicts};(${client})();</script></body></html>`}
 function client(){
 const $=s=>document.querySelector(s),app=$('#app'),modal=$('#modal'),esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;')
 const paths={lock:'M6 10V7a6 6 0 0112 0v3M4 10h16v12H4zM12 15v3',grid:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',users:'M15 21v-2a5 5 0 00-5-5H7a5 5 0 00-5 5v2M12 7a3.5 3.5 0 11-7 0 3.5 3.5 0 017 0M16 4q6 3 0 7M17 14q5 1 5 7',box:'M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10M8 4.5l9 5',history:'M3 11a9 9 0 119 10 9 9 0 01-8-5M3 4v7h6M12 7v5l4 2',check:'M21 12a9 9 0 11-9-9h3M8 11l4 4 10-11',plus:'M5 12h14M12 5v14',link:'M10 13a5 5 0 017-7l2-2M14 11a5 5 0 01-7 7l-2 2M8 16l8-8',search:'M17 10a7 7 0 11-14 0 7 7 0 0114 0M15 15l6 6',x:'M5 5l14 14M19 5L5 19',menu:'M3 5h18M3 12h18M3 19h18',flag:'M5 22V3C11-1 16 7 21 3V15C16 19 11 11 5 15',arrow:'M9 5l7 7-7 7',list:'M9 5h12M9 12h12M9 19h12M3 5h1M3 12h1M3 19h1',edit:'M4 16L17 3l4 4L8 20l-5 1zM14 6l4 4'}
@@ -246,35 +285,65 @@ function render(){
  </div></main>`
  if($('#body')){table();$('#q').oninput=e=>{query=e.target.value;table()};$('#filter').onchange=e=>{filter=e.target.value;table()}}
 }
-function open(title,html){modal.innerHTML='<div class="row space"><h2 id="dialogTitle">'+esc(title)+'</h2>'+btn('close','','x','plain')+'</div><br>'+html+'<div role="alert" id="error"></div>';if(!modal.open)modal.showModal()}
+function open(title,html){modal.innerHTML='<div class="row space"><h2 id="dialogTitle">'+esc(title)+'</h2>'+btn('close','','x','plain')+'</div><br>'+html+'<div role="alert" id="error"></div>';if(!modal.open)modal.showModal();modal.scrollTop=0}
 function input(label,id,v='',type='text'){return `<label>${label}<input type="${type}" id="${id}" value="${esc(v)}"></label>`}
 function row(r={}){
  let el=document.createElement('div');el.className='box task'
- el.innerHTML=`<div class="row formrow"><label style="flex:1.5">Benefit<input list="options" class="benefit" value="${esc(r.name)}" placeholder="Choose or type"></label>${input('Owner','owner',r.owner)}${input('Due date','due',r.due,'date')}${btn('remove','','x','plain')}</div><small class="match"></small><div role="alert" class="warning orange"></div><div style="margin-top:8px">${input('Evidence URL · HTTPS, unverified','proof',r.proof,'url')}</div>`
+ el.innerHTML=`<div class="row formrow"><label style="flex:1.5">Benefit<input list="options" class="benefit" value="${esc(r.name)}" placeholder="Choose or type"></label>${input('Owner','owner',r.owner)}${input('Due date','due',r.due,'date')}${btn('remove','','x','plain')}</div><label class="placement-field">Placement<select class="placement" aria-label="Placement"><option value="">Choose a placement…</option><option value="none">No exclusive placement</option>${slotIds.map((id,i)=>'<option value="'+id+'">'+slots[i]+'</option>').join('')}</select></label><small class="match"></small><div role="alert" class="warning orange"></div><div style="margin-top:8px">${input('Evidence URL · HTTPS, unverified','proof',r.proof,'url')}</div>`
  for(let i of el.querySelectorAll('[id]')){i.className=i.id;i.removeAttribute('id')}
- $('#rows').append(el);el.querySelector('.benefit').oninput=()=>{if(!$('#recovery').children.length)$('#error').textContent='';warnings()};warnings()
+ const field=el.querySelector('.benefit'),select=el.querySelector('.placement')
+ let fixed=Object.hasOwn(r,'placement_id')
+ const suggest=()=>{const hint=placement(field.value);select.value=hint.uncertain||hint.error?'':hint.id||'none'}
+ if(fixed)select.value=slotId(r)||'none'
+ else suggest()
+ function refresh(){if(!$('#recovery').children.length)$('#error').textContent='';warnings()}
+ select.onchange=()=>{fixed=true;refresh()}
+ field.oninput=()=>{if(!fixed)suggest();refresh()}
+ $('#rows').append(el);warnings()
+}
+function formRows(){
+ return [...document.querySelectorAll('.task')].map(el=>{
+ const value=k=>el.querySelector('.'+k).value
+ return {name:value('benefit'),owner:value('owner'),due:value('due'),proof:value('proof'),placement_id:value('placement')}
+ })
 }
 function warnings(){
  const held=availability(d,pid),seen=new Set()
  document.querySelectorAll('.task').forEach(el=>{
- const match=placement(el.querySelector('.benefit').value),id=match.id
+ const choice=el.querySelector('.placement').value
+ const match=resolvePlacement(el.querySelector('.benefit').value,choice||undefined),id=match.id
  const name=slots[slotIds.indexOf(id)]
- el.querySelector('.warning').textContent=match.error||(seen.has(id)?'Duplicate placement. Use one row for '+name+'.':held[id]?name+' is reserved by '+held[id]+'. Available: '+slots.filter((s,i)=>!held[slotIds[i]]).join(', '):'')
+ el.querySelector('.warning').textContent=match.error||(!choice?'Choose a placement.':seen.has(id)?'Duplicate placement. Use one row for '+name+'.':held[id]?name+' is reserved by '+held[id]+'. Available: '+(slots.filter((s,i)=>!held[slotIds[i]]).join(', ')||'none'):'')
  el.querySelector('.match').textContent=id?'Exclusive slot · '+name:''
  if(id)seen.add(id)
  })
 }
+function compare(remote){
+ const mine=formRows(),rows=[]
+ const add=(label,left,right)=>{if(left!==right)rows.push([label,left||'—',right||'—'])}
+ add('Sponsor',$('#name').value,remote.name);add('Tier',$('#tier').value,remote.tier)
+ const label=r=>!r?'—':slotId(r)?slots[slotIds.indexOf(slotId(r))]:'No exclusive placement'
+ for(let i=0;i<Math.max(mine.length,remote.rows.length);i++){
+  const a=mine[i],b=remote.rows[i],prefix=(i+1)+' · '
+  for(const [k,title] of Object.entries({name:'Benefit',owner:'Owner',due:'Deadline',proof:'Evidence'}))add(prefix+title,a?.[k],b?.[k])
+  add(prefix+'Placement',label(a),label(b))
+ }
+ const details=document.createElement('div')
+ details.className='comparison'
+ details.innerHTML='<p>Latest status: '+(remote.live?'Confirmed':'Draft')+'</p><table><thead><tr><th>Field</th><th>Your changes</th><th>Latest saved version</th></tr></thead><tbody>'+rows.map(row=>'<tr>'+row.map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')+'</tbody></table>'
+ return details
+}
 function edit(p){
  pid=p?.id
- open(p?'Edit sponsor':'Add sponsor',`<div class="row">${input('Sponsor name','name',p?.name)}${input('Tier','tier',p?.tier||'Partner')}</div><hr><div class="row space"><h3>Deliverables</h3>${btn('row','Add item','plus')}</div><p>Opening stage, Closing stage, Keynote and Premium booth are exclusive. Use one row per placement.</p><datalist id="options">${choices.map(s=>'<option>'+s+'</option>').join('')}</datalist><div id="rows"></div><div id="recovery"></div>${btn('row','Add deliverable','plus','plain')}
+ open(p?'Edit sponsor':'Add sponsor',`<div class="row">${input('Sponsor name','name',p?.name)}${input('Tier','tier',p?.tier||'Partner')}</div><hr><div class="row space"><h3>Deliverables</h3>${btn('row','Add item','plus')}</div><p>Opening stage, Closing stage, Keynote and Premium booth are exclusive. Use one row per placement. Check the suggested slot before saving. Editing saved text never changes a slot automatically.</p><datalist id="options">${choices.map(s=>'<option>'+s+'</option>').join('')}</datalist><div id="rows"></div><div id="recovery"></div>${btn('row','Add deliverable','plus','plain')}
  ${p?.live?'<hr><h3>Sponsor portal</h3><p>Anyone with this link can see this sponsor’s saved deliverables and evidence.</p>'+(p.share?'<div class="row wrap"><a class="btn" target="_blank" rel="noopener" href="'+share(p)+'">Preview</a>'+btn('copyShare','Copy link')+btn('revoke','Revoke','', 'danger')+'</div>':btn('share','Create read-only link','link')):''}
  <footer>${p?btn('delete','Remove','','plain danger'):''}${btn('draft',p?.live?'Move to draft':'Save draft')}${btn('confirm',p?.live?'Save changes':'Confirm sponsor','check','dark')}</footer>`)
  for(let r of p?.rows||[{}])row(r)
- modal.scrollTop=0
+ modal.scrollTop=0;$('#name').focus()
 }
 async function copy(s){try{await navigator.clipboard.writeText(s);toast('Copied')}catch{prompt('Copy this value',s)}}
-const promptText=()=> 'Use SponsorLock to add Nexus Cloud as a title sponsor for '+d.event+' with Opening stage and two LinkedIn posts. Use workspace '+code()+'. Return the full review URL.'
-function connect(){open('Connect Claude',`<div class="box">${d.log.some(l=>l.note.startsWith('MCP draft'))?'MCP activity recorded for this event.':'No MCP drafts received yet.'} Only Claude can show whether your account is currently connected.</div><p>In Claude, open Explore → Plugins → Your plugins → Add → Add custom connector. In older layouts use Settings → Connectors. Paste this URL, choose Continue, verify SponsorLock and choose Add. Choose no sign-in if prompted.</p><div class="box"><code>${location.origin}/connector</code><br><br>${btn('url','Copy MCP URL','link')}</div><p>Enable SponsorLock in a new chat. Use this prompt for the current event, then open the review link Claude returns.</p><div class="box">${esc(promptText())}<br><br>${btn('prompt','Copy prompt')}</div><small>This prompt includes your private edit code. Only share it with your own Claude session. Omit the code to create a separate event. Use fictional data for testing.</small><footer>${btn('smoke','Run isolated demo test')}${btn('test','Test MCP endpoint')}${btn('close','Done','','dark')}</footer>`)}
+const promptText=()=>examplePrompt(d,code())
+function connect(){open('Connect Claude',`<div class="box">${d.log.some(l=>l.note.startsWith('MCP draft'))?'MCP activity recorded for this event.':'No MCP drafts received yet.'} Only Claude can show whether your account is currently connected.</div><p>In Claude, open Explore → Plugins → Your plugins → Add → Add custom connector. In older layouts use Settings → Connectors. Paste this URL, choose Continue, verify SponsorLock and choose Add. Choose no sign-in if prompted.</p><div class="box"><code>${location.origin}/connector</code><br><br>${btn('url','Copy MCP URL','link')}</div><p>Enable SponsorLock in a new chat. Use this prompt for the current event, then open the review link Claude returns.</p><div class="box">${esc(promptText())}<br><br>${btn('prompt','Copy prompt')}</div><small>This prompt includes your private edit code. Only share it with your own Claude session. For a separate event use New event, or ask Claude to generate a fresh private UUID v4 request_id and reuse it on retries. Use fictional data for testing.</small><footer>${btn('smoke','Run isolated demo test')}${btn('test','Test MCP endpoint')}${btn('close','Done','','dark')}</footer>`)}
 async function load(){
  modal.close();let [,token,a,b]=location.hash.match(/^#(edit|view)\/([^/]+)(?:\/(.+))?$/)||[]
  guest=token==='view';d=null
@@ -329,10 +398,12 @@ async function act(a,t){
  await post('initialize',{protocolVersion:'2025-06-18',clientInfo:{name:'SponsorLock test',version:'1'},capabilities:{}})
  let list=await post('tools/list',{})
  if(list.tools.length!==3)throw Error('Missing tools')
+ const request_id=crypto.randomUUID()
  async function draft(sponsor,workspace){
- return JSON.parse((await post('tools/call',{name:'create_sponsor_draft',arguments:{event:'Integration check',workspace,sponsor,deliverables:[{name:'Opening stage'}]}})).content[0].text)
+ return JSON.parse((await post('tools/call',{name:'create_sponsor_draft',arguments:{event:'Integration check',request_id:workspace?undefined:request_id,workspace,sponsor,deliverables:[{name:'Opening stage'}]}})).content[0].text)
  }
  let a=await draft('Nexus'),[id,key]=a.workspace.split('.'),base={id,key}
+ if((await draft('Nexus')).review_url!==a.review_url)throw Error('Retry check failed')
  let first=(await api({...base,op:'read'})).d
  await api({...base,op:'save',rev:first.rev,pid:first.people[0].id,name:'Nexus',live:true,rows:[{name:'Opening stage'}]})
  let second=await draft('Orbit',a.workspace)
@@ -360,10 +431,9 @@ async function act(a,t){
  const old=d.people.find(x=>x.id===pid),remote=next.people.find(x=>x.id===pid)
  if(pid&&!remote){toast('This sponsor was removed. Copy your edits before closing.');return}
  if(pid&&JSON.stringify(old)!==JSON.stringify(remote)){
- const details=document.createElement('pre');details.style.whiteSpace='pre-wrap'
- details.textContent=JSON.stringify({sponsor:remote.name,tier:remote.tier,confirmed:remote.live,items:remote.rows},null,2)
+ const details=compare(remote)
  $('#recovery').replaceChildren('A teammate changed this sponsor. Compare the saved values below with your form. Keeping your form replaces these values only on your next save.',details)
- $('#recovery').insertAdjacentHTML('beforeend',btn('keep','Keep my form')+btn('latest','Use saved version'))
+ $('#recovery').insertAdjacentHTML('beforeend',btn('keep','Keep my changes')+btn('latest','Use latest version'))
  pending=next;return
  }
  d=next;remember();render();warnings();$('#recovery').replaceChildren();toast('Latest reservations loaded. Review your entries and save again.');break}
@@ -374,7 +444,9 @@ async function act(a,t){
  break}
  case 'confirm':case 'draft':{
  if(a==='draft'&&p?.live&&!confirm('Release reservations and revoke the sponsor link?'))return
- let rows=[...document.querySelectorAll('.task')].map(el=>{let [name,owner,due,proof]=[...el.querySelectorAll('input')].map(i=>i.value);return {name,owner,due,proof}})
+ let rows=formRows()
+ const unresolved=rows.find(r=>!r.placement_id)
+ if(unresolved)throw Error(placement(unresolved.name).error||'Choose a placement for each benefit, including No exclusive placement for supporting work.')
  view='Overview';query=filter=''
  await save({op:'save',name:$('#name').value,tier:$('#tier').value,pid,rows,live:a==='confirm'});toast(a==='draft'?'Draft saved':'Sponsor confirmed');break}
  case 'share':case 'revoke':{
@@ -386,17 +458,24 @@ async function act(a,t){
  case 'delete':if(confirm('Remove this sponsor and release its inventory?'))await save({op:'delete',pid});break
  }
 }
+modal.addEventListener('close',()=>{
+ if(!modal.open&&pid&&d&&!guest){
+ const trigger=document.querySelector('tr[data-p="'+pid+'"] button')
+ if(trigger)trigger.focus({preventScroll:true})
+ }
+})
 document.onclick=async e=>{
  let t=e.target.closest('[data-a]'),tr=e.target.closest('[data-p]')
  if(!e.target.closest('aside')&&t?.dataset.a!=='menu')$('aside')?.classList.remove('open')
  if(tr)return edit(d.people.find(p=>p.id===tr.dataset.p))
  if(!t)return
+ const focusBefore=document.activeElement
  t.disabled=true
  try{await act(t.dataset.a,t)}catch(err){
  if(err.status===409&&$('#recovery')&&/Workspace updated|saved first/.test(err.message)){
  $('#recovery').innerHTML=btn('reconcile','Compare latest changes');$('#recovery').scrollIntoView({block:'center'});toast('A newer version exists. Your edits are still here.')
  }else toast(err.message)
- }finally{t.disabled=false}
+ }finally{t.disabled=false;if(t.isConnected&&document.activeElement===document.body&&focusBefore===t)t.focus()}
 }
 function boot(){load().catch(err=>{app.className='guest';app.innerHTML=brand+'<h2>'+esc(err.message)+'</h2><a href="/">Open workspace</a>'})}
 async function sync(){

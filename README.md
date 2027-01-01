@@ -4,13 +4,13 @@ A sponsorship operations dashboard for event organizers. Create a draft in Claud
 
 ## Quick start
 
-Open the deployed app. Each browser starts with an isolated illustrative BuildCon event. All sponsorships are fictional and sample proof links are placeholders. Click New event for a clean event. Save your private edit link separately. Anyone with that link can edit the event. Never share it in a recording or public submission.
+Open [SponsorLock](https://sponsorlock.vercel.app/). Each browser starts with an isolated illustrative BuildCon event. All sponsorships are fictional and sample proof links are placeholders. Click New event for a clean event. Save your private edit link separately. Anyone with that link can edit the event. Never share it in a recording or public submission.
 
-1. Select Connect Claude and copy the remote MCP URL ending in /connector.
+1. Select Connect Claude and copy the remote MCP URL [ending in /connector](https://sponsorlock.vercel.app/connector).
 2. In Claude, open Explore → Plugins → Your plugins → Add → Add custom connector. In older layouts, use Settings → Connectors. Add a custom connector named SponsorLock using that address. Enable the connector in a new conversation.
-3. Try “Use SponsorLock to create an event called Summit 2027. Add Nexus Cloud as Title sponsor with Opening stage and two LinkedIn posts. Give me the full review link.”
+3. Try “Use SponsorLock to create an event called Vertex Summit 2027. Generate a private random UUID v4 as request_id and reuse it on retries. Add Nexus Cloud as Title sponsor with Opening stage and two LinkedIn posts. Give me the full review link.”
 4. Open the private review link, edit an owner and confirm. In the same chat ask “Reuse that exact workspace code. Add Orbit Systems with Opening stage. Report conflicts and return the review link.”
-5. Change Orbit to Closing stage. Add an HTTPS evidence URL, confirm and reopen to create a revocable read-only link. Opening stage, Closing stage, Keynote and Premium booth each have one slot. Other items are free text.
+5. Change both Benefit and Placement for Orbit to Closing stage. Add an HTTPS evidence URL, confirm and reopen to create a revocable read-only link. Opening stage, Closing stage, Keynote and Premium booth each have one slot. Other items are free text.
 6. Press / for the event console. Use inventory, tasks, log, find NAME, add or claude. The active dashboard checks for changes every 15 seconds and on focus. Open editors preserve unsaved changes. On stale edits, select Compare latest changes before saving again.
 
 ## Architecture
@@ -29,11 +29,11 @@ Demo constraints: bearer edit links, public creation, no identity verification o
 
 ## Reservation and retry rules
 
-One row represents one item. Benefit text is retained, including case and internal whitespace. Matching uses normalized spelling and a stable slot ID. Recaps and recordings without placement rights do not take a slot. Separate combined placements before saving. Check the displayed match before confirming. The matcher cannot interpret arbitrary synonyms or reconstruct descriptions truncated by an earlier release. Review legacy records against original agreements.
+One row represents one item. Benefit text is retained, including case and internal whitespace. New descriptions suggest a placement. The saved placement_id controls availability. Choose opening_stage, closing_stage, keynote, premium_booth or none for supporting materials. Editing saved text preserves the selection. Resolve contradictions before saving. Recaps and recordings without placement rights do not take a slot. Separate combined placements before saving. Check the displayed match before confirming. The matcher cannot interpret arbitrary synonyms or reconstruct descriptions truncated by an earlier release. Review legacy records against original agreements.
 
 Only human confirmation reserves a slot. Moving back to draft releases it and revokes the share link. A submitted HTTPS link is not verified evidence. Confirmed items count toward obligations. Proposed items are reported separately.
 
-For first creation without a workspace supply a **new private random UUID v4** as `request_id`. Generate it with a trusted UUID generator, keep it secret like the edit URL and reuse it only on retries of the same payload. A replay after confirmation returns the current record. Changed terms with the same key are rejected. Without that key first calls remain independent so unrelated anonymous users never receive an edit link just because they typed the same event and sponsor names. For subsequent sponsors reuse the exact workspace code and event name.
+For first creation without a workspace supply a **new private random UUID v4** as `request_id`. Generate it with a trusted UUID generator, keep it secret like the edit URL and reuse it only on retries of the same payload. A replay after confirmation returns the current record. Changed terms with the same key are rejected. A missing key produces a retry instruction without creating an event. Use the returned private UUID for that request. Separate keys isolate identical event names. For subsequent sponsors reuse the exact workspace code and event name.
 
 ## Manual acceptance checks
 
