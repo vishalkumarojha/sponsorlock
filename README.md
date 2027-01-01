@@ -24,7 +24,6 @@ Demo constraints: bearer edit links, public creation, no identity verification o
 ## Assessment links
 
 - [Live application](https://sponsorlock.vercel.app/) · [MCP server](https://sponsorlock.vercel.app/connector) (POST endpoint for a remote MCP client)
-- [Founder pitch, demo and cost assumptions](PITCH.md)
 - [Test suite](test.mjs) · run `npm test` on Node 24. Browser script parsing only verifies syntax. For real workflows follow the manual checks below.
 
 ## Reservation and retry rules
@@ -37,7 +36,7 @@ For first creation without a workspace supply a **new private random UUID v4** a
 
 ## Manual acceptance checks
 
-1. Start an empty event. Confirm there are no sample records. Follow PITCH.md in a new Claude chat. Use the returned link and change an owner. Reload to verify persistence.
+1. Start an empty event. Confirm there are no sample records. Use the quick start prompt in a new Claude chat. Use the returned link and change an owner. Reload to verify persistence.
 2. Try requesting Opening  stage after another sponsor confirms Opening stage. The warning should identify the holder. Confirming should fail until a free slot is selected.
 3. Open the same private event in two tabs. Edit the same sponsor differently, save the first, then save the second. Compare the latest version and explicitly choose which to keep. When search has focus, an incoming update should display Changes available until applied.
 4. Open the portal separately. Confirm no internal owner or other sponsor is visible. Revoke and refresh. The integrated smoke test requires the expected HTTP 404 and revocation message.
